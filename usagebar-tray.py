@@ -33,6 +33,8 @@ import webbrowser
 from datetime import datetime
 import threading
 import importlib.util
+import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Import history tracking using importlib (more reliable than regular imports)
 try:
@@ -87,6 +89,11 @@ PROVIDER_CONFIG = {
 
 # providers that are considered "critical" for the tray icon label
 PRIMARY_PROVIDERS = ['codex', 'claude', 'gemini', 'zai']
+INDICATOR_LABEL_GUIDE = "🔴 100%"
+PROVIDER_CLI_TIMEOUT_SECONDS = 8
+PROVIDER_REFRESH_WORKERS = 4
+STALE_PROVIDER_TTL_SECONDS = 3600
+PROVIDER_QUIET_ERRORS = {'cursor', 'factory', 'antigravity', 'zai'}
 
 class UsageBarTray:
     """The main application class for the UsageBar system tray."""
@@ -112,11 +119,14 @@ class UsageBarTray:
             AppIndicator3.IndicatorCategory.APPLICATION_STATUS
         )
         self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
-        self.indicator.set_label("⏳", "")
+        self.set_indicator_label("⏳")
 
         self.provider_data = []
         self.last_refresh = None
         self.is_refreshing = False
+        self.partial_error_message = None
+        self.last_successful_providers = set()
+        self.provider_cache = {}
 
         # Initialize history tracking
         if HISTORY_AVAILABLE:
@@ -131,6 +141,7 @@ class UsageBarTray:
 
         # Load user settings or set defaults
         self.load_settings()
+        self.load_provider_cache_from_history()
 
         # Set the initial menu state
         self.set_loading_menu()
@@ -147,6 +158,7 @@ class UsageBarTray:
         """Load settings from the local config file."""
         self.refresh_interval = 300 # Default: 5 minutes
         self.show_details = False
+        self.sparkline_width = 14  # shorter width is less likely to clip on GNOME
         try:
             if os.path.exists(SETTINGS_FILE):
                 with open(SETTINGS_FILE, 'r') as f:
@@ -219,7 +231,7 @@ class UsageBarTray:
         self.is_refreshing = True
         # Set loading icon in tray
         if not self.last_refresh:
-            self.indicator.set_label("⏳", "")
+            self.set_indicator_label("⏳")
         
         # Run the CLI in a separate thread to keep UI responsive
         thread = threading.Thread(target=self.fetch_all_data_thread, daemon=True)
@@ -229,40 +241,41 @@ class UsageBarTray:
     def fetch_all_data_thread(self):
         """Background thread logic for calling the Swift CLI."""
         try:
-            # Call the 'usagebar' CLI (must be in system PATH)
-            cmd = ["usagebar", "usage", "--provider", "all", "--format", "json"]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            
-            # Parse the JSON output from the CLI
-            data = None
-            for line in result.stdout.split('\n'):
-                line = line.strip()
-                if line.startswith('['):
-                    try:
-                        data = json.loads(line)
-                        break
-                    except json.JSONDecodeError:
-                        continue
-            
+            data, errors = self.fetch_all_providers_data()
+
             if data:
-                # Update UI on the main GTK thread
-                GLib.idle_add(self.on_data_ready, data)
+                partial_error = self.summarize_errors(errors)
+                GLib.idle_add(self.on_data_ready, data, partial_error)
             else:
-                GLib.idle_add(self.on_error, "CLI returned no data")
-                
+                message = self.summarize_errors(errors) or "No provider data returned"
+                GLib.idle_add(self.on_error, message)
         except Exception as e:
             print(f"[UsageBar] Data fetch error: {e}")
             GLib.idle_add(self.on_error, str(e))
         finally:
-            self.is_refreshing = False
+            GLib.idle_add(self.on_refresh_complete)
 
-    def on_data_ready(self, data):
+    def on_refresh_complete(self):
+        """Main thread callback to clear active refresh state."""
+        self.is_refreshing = False
+        return False
+
+    def on_data_ready(self, data, partial_error=None):
         """Main thread callback for successful data fetch."""
-        self.provider_data = data
-        self.last_refresh = datetime.now()
+        now = datetime.now()
+        self.update_provider_cache(data, now)
+        self.prune_provider_cache(now)
+        self.provider_data = self.cached_provider_payloads()
+        if data:
+            self.last_refresh = now
+            self.last_successful_providers.update(
+                str(item.get('provider', '')).lower()
+                for item in data
+                if isinstance(item, dict) and item.get('provider'))
+        self.partial_error_message = partial_error
 
         # Save to history
-        if self.history:
+        if self.history and data:
             try:
                 self.history.save_snapshot(data)
             except Exception as e:
@@ -273,6 +286,16 @@ class UsageBarTray:
 
     def on_error(self, msg):
         """Main thread callback for data fetch failures."""
+        now = datetime.now()
+        self.prune_provider_cache(now)
+        cached = self.cached_provider_payloads()
+        if cached:
+            self.provider_data = cached
+            self.partial_error_message = msg
+            self.build_full_menu()
+            return False
+
+        self.partial_error_message = None
         self.build_error_menu(msg)
         return False
 
@@ -296,6 +319,312 @@ class UsageBarTray:
         menu.show_all()
         self.indicator.set_menu(menu)
 
+    def load_provider_cache_from_history(self):
+        """Warm provider cache from historical snapshots so rows stay visible after restart."""
+        if not self.history:
+            return
+
+        try:
+            latest = self.history.get_latest_snapshots()
+        except Exception as e:
+            print(f"[UsageBar] Warning: Could not load history cache: {e}")
+            return
+
+        now = datetime.now()
+        restored = 0
+        for provider_id, snapshot in latest.items():
+            if not isinstance(snapshot, dict):
+                continue
+            payload = snapshot.get("data")
+            if not isinstance(payload, dict):
+                continue
+            usage = payload.get("usage")
+            if not isinstance(usage, dict) or not usage:
+                continue
+
+            provider_key = str(provider_id).lower()
+            self.provider_cache[provider_key] = {
+                "data": payload,
+                "seen_at": now,
+            }
+            self.last_successful_providers.add(provider_key)
+            restored += 1
+
+        if restored > 0:
+            self.provider_data = self.cached_provider_payloads()
+            print(f"[UsageBar] Restored {restored} provider rows from history cache")
+
+    def provider_timeout_seconds(self, provider_id):
+        """Provider-specific CLI timeout tuning."""
+        if provider_id == "claude":
+            return 15
+        if provider_id in {"cursor", "factory", "antigravity"}:
+            return 5
+        return PROVIDER_CLI_TIMEOUT_SECONDS
+
+    def fetch_single_provider_data(self, provider_id):
+        """
+        Fetch one provider using the CLI with an isolated timeout.
+
+        Returns:
+            Tuple[dict|None, str|None] -> (provider_payload, error_message)
+        """
+        cmd = ["usagebar", "usage", "--provider", provider_id, "--format", "json"]
+        timeout_seconds = self.provider_timeout_seconds(provider_id)
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            return None, f"{provider_id}: timed out after {timeout_seconds}s"
+        except Exception as e:
+            return None, f"{provider_id}: {e}"
+
+        payload = self.parse_provider_payload(result.stdout)
+        stderr_summary = self.summarize_stderr(result.stderr, max_lines=1)
+
+        if isinstance(payload, list) and payload:
+            first = payload[0]
+            if not isinstance(first, dict):
+                return None, f"{provider_id}: invalid payload shape"
+            if result.returncode != 0 and stderr_summary:
+                return first, f"{provider_id}: {stderr_summary}"
+            return first, None
+
+        if stderr_summary:
+            return None, f"{provider_id}: {stderr_summary}"
+        if result.returncode != 0:
+            return None, f"{provider_id}: exit {result.returncode}"
+        return None, f"{provider_id}: no data"
+
+    def fetch_all_providers_data(self):
+        """Fetch all providers in parallel so one stuck provider does not block the tray."""
+        provider_ids = list(PROVIDER_CONFIG.keys())
+        results = []
+        errors = []
+
+        max_workers = min(PROVIDER_REFRESH_WORKERS, len(provider_ids))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {
+                pool.submit(self.fetch_single_provider_data, provider_id): provider_id
+                for provider_id in provider_ids
+            }
+            for future in as_completed(futures):
+                provider_id = futures[future]
+                try:
+                    provider_payload, error = future.result()
+                except Exception as e:
+                    errors.append(f"{provider_id}: {e}")
+                    continue
+
+                if provider_payload is not None:
+                    results.append(provider_payload)
+                if error:
+                    errors.append(error)
+
+        return results, errors
+
+    def update_provider_cache(self, provider_data, seen_at):
+        """Merge latest provider payloads into in-memory cache."""
+        for item in provider_data:
+            if not isinstance(item, dict):
+                continue
+            provider_id = str(item.get("provider", "")).lower()
+            if not provider_id:
+                continue
+            self.provider_cache[provider_id] = {
+                "data": item,
+                "seen_at": seen_at,
+            }
+
+    def prune_provider_cache(self, now):
+        """Drop stale provider cache entries that have not refreshed recently."""
+        stale_ids = []
+        for provider_id, entry in self.provider_cache.items():
+            seen_at = entry.get("seen_at")
+            if not isinstance(seen_at, datetime):
+                stale_ids.append(provider_id)
+                continue
+            age_seconds = (now - seen_at).total_seconds()
+            if age_seconds > STALE_PROVIDER_TTL_SECONDS:
+                stale_ids.append(provider_id)
+
+        for provider_id in stale_ids:
+            self.provider_cache.pop(provider_id, None)
+
+    def cached_provider_payloads(self):
+        """Return current cached provider payloads as a list."""
+        return [entry.get("data", {}) for entry in self.provider_cache.values() if isinstance(entry, dict)]
+
+    def summarize_errors(self, errors, show=3):
+        """Summarize a list of provider errors into a compact single-line message."""
+        if not errors:
+            return None
+
+        surfaced = []
+        hidden_provider_ids = []
+        for raw in errors:
+            provider_id, message = self.split_provider_error(raw)
+            if self.should_hide_partial_error(provider_id, message):
+                if provider_id:
+                    hidden_provider_ids.append(provider_id)
+                continue
+            surfaced.append((provider_id, message))
+
+        if not surfaced:
+            return None
+
+        provider_names = []
+        message_fallback = []
+        for provider_id, message in surfaced:
+            if provider_id:
+                provider_names.append(self.provider_display_name(provider_id))
+            elif message:
+                message_fallback.append(message)
+
+        provider_names = sorted(set(provider_names))
+        hidden_provider_ids = sorted(set(hidden_provider_ids))
+
+        if provider_names:
+            base = f"Unavailable: {', '.join(provider_names[:show])}"
+            extra = len(provider_names) - show
+            if extra > 0:
+                base += f" +{extra} more"
+            return base[:220]
+
+        shown = message_fallback[:show]
+        if len(message_fallback) > show:
+            shown.append(f"+{len(message_fallback) - show} more")
+        return " | ".join(shown)[:220]
+
+    def split_provider_error(self, raw_error):
+        """Split a serialized provider error into (provider_id, message)."""
+        text = (raw_error or "").strip()
+        if not text:
+            return None, ""
+        if ":" not in text:
+            return None, text
+        provider_id, message = text.split(":", 1)
+        provider_id = provider_id.strip().lower()
+        message = message.strip()
+        if provider_id not in PROVIDER_CONFIG:
+            return None, text
+        return provider_id, message
+
+    def provider_display_name(self, provider_id):
+        """Human display name for provider id."""
+        return PROVIDER_CONFIG.get(provider_id, {}).get("name", provider_id)
+
+    def should_hide_partial_error(self, provider_id, message):
+        """
+        Hide expected "not configured/not logged in" errors from the top banner.
+
+        We still surface these errors after a provider has successfully loaded once.
+        """
+        if not provider_id:
+            return False
+        if provider_id not in PROVIDER_QUIET_ERRORS:
+            return False
+
+        lower_message = (message or "").lower()
+        expected_patterns = [
+            "no cursor session found",
+            "no factory session found",
+            "language server not detected",
+            "failed to parse z.ai response",
+            "z.ai json decoding error",
+        ]
+
+        if provider_id in self.last_successful_providers:
+            return False
+
+        return any(pattern in lower_message for pattern in expected_patterns)
+
+    def parse_provider_payload(self, raw_stdout):
+        """
+        Parse provider JSON payload from CLI stdout.
+
+        Handles plain JSON arrays, pretty-printed arrays, and prefixed text.
+        """
+        text = (raw_stdout or "").strip()
+        if not text:
+            return None
+
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+        decoder = json.JSONDecoder()
+        for idx, char in enumerate(text):
+            if char != "[":
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(text[idx:])
+                if isinstance(parsed, list):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+        return None
+
+    def summarize_stderr(self, raw_stderr, max_lines=2):
+        """Extract a short human-readable error summary from CLI stderr output."""
+        lines = [line.strip() for line in (raw_stderr or "").splitlines() if line.strip()]
+        if not lines:
+            return None
+        summary = " | ".join(lines[:max_lines])
+        return summary[:220]
+
+    def set_indicator_label(self, label_text):
+        """
+        Set the tray indicator label using a fixed guide width.
+
+        GNOME's AppIndicator rendering can clip dynamic labels if guide is empty.
+        """
+        try:
+            self.indicator.set_label(label_text, INDICATOR_LABEL_GUIDE)
+        except Exception:
+            self.indicator.set_label(label_text, "")
+
+    def safe_float(self, value):
+        """Parse a numeric value safely; return None for non-numeric/invalid values."""
+        if value is None:
+            return None
+        try:
+            if isinstance(value, str):
+                stripped = value.strip().replace("%", "")
+                if not stripped:
+                    return None
+                numeric = float(stripped)
+            else:
+                numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(numeric):
+            return None
+        return numeric
+
+    def safe_percent(self, value):
+        """Parse percentage value and clamp into [0, 100]."""
+        numeric = self.safe_float(value)
+        if numeric is None:
+            return 0.0
+        return max(0.0, min(100.0, numeric))
+
+    def provider_used_percent(self, provider_data):
+        """Safely extract primary used percentage for provider sorting."""
+        usage = provider_data.get('usage') or {}
+        if not isinstance(usage, dict):
+            return 0.0
+        primary = usage.get('primary') or {}
+        if not isinstance(primary, dict):
+            return 0.0
+        return self.safe_percent(primary.get('usedPercent'))
+
     def make_progress_bar(self, percent_remaining, width=20):
         """
         Create a visual Unicode progress bar with color coding.
@@ -303,6 +632,8 @@ class UsageBarTray:
         Uses Unicode block characters for a smooth bar appearance
         that renders reliably in GTK menus.
         """
+        percent_remaining = max(0.0, min(100.0, percent_remaining))
+
         if percent_remaining >= 50:
             color_char = '🟢'
         elif percent_remaining >= 20:
@@ -350,7 +681,7 @@ class UsageBarTray:
         
         menu.show_all()
         self.indicator.set_menu(menu)
-        self.indicator.set_label("⚠️", "")
+        self.set_indicator_label("⚠️")
 
     def build_full_menu(self):
         """Build the rich, expandable main menu from provider data with modern UI."""
@@ -358,150 +689,170 @@ class UsageBarTray:
         lowest_primary = 100
         critical_id = None
 
+        if self.partial_error_message:
+            partial = Gtk.MenuItem(label=f"⚠️ Partial refresh: {self.partial_error_message}")
+            partial.set_sensitive(False)
+            menu.append(partial)
+            menu.append(Gtk.SeparatorMenuItem())
+
         # Sort providers by usage (highest used first)
         sorted_data = sorted(
             self.provider_data,
-            key=lambda p: p.get('usage', {}).get('primary', {}).get('usedPercent', 0),
+            key=self.provider_used_percent,
             reverse=True
         )
 
+        rendered_rows = 0
         for p_data in sorted_data:
-            p_id = p_data.get('provider', '?').lower()
-            usage = p_data.get('usage', {})
-            if not usage: continue
+            try:
+                provider_raw = p_data.get('provider', '?')
+                p_id = str(provider_raw).lower()
+                usage = p_data.get('usage') or {}
+                if not isinstance(usage, dict):
+                    usage = {}
 
-            config = PROVIDER_CONFIG.get(p_id, {'icon': '📊', 'name': p_id.upper(), 'url': None})
-            primary = usage.get('primary', {})
-            p_rem = 100 - primary.get('usedPercent', 0)
+                config = PROVIDER_CONFIG.get(p_id, {'icon': '📊', 'name': p_id.upper(), 'url': None})
+                primary = usage.get('primary') or {}
+                if not isinstance(primary, dict):
+                    primary = {}
+                p_rem = 100.0 - self.safe_percent(primary.get('usedPercent'))
 
-            # Track health of primary providers for the tray hub label
-            if p_id in PRIMARY_PROVIDERS and p_rem < lowest_primary:
-                lowest_primary = p_rem
-                critical_id = p_id
+                # Track health of primary providers for the tray hub label
+                if p_id in PRIMARY_PROVIDERS and p_rem < lowest_primary:
+                    lowest_primary = p_rem
+                    critical_id = p_id
 
-            # Create provider header with emoji and status
-            # Using simple text label for maximum compatibility
-            status_emoji = self.get_status_emoji(p_rem)
-            header_label = f"{config['icon']} {config['name']}  {status_emoji} {p_rem:.0f}%"
-            provider_root = Gtk.MenuItem(label=header_label)
+                # Create provider header with emoji and status
+                status_emoji = self.get_status_emoji(p_rem)
+                header_label = f"{config['icon']} {config['name']}  {status_emoji} {p_rem:.0f}%"
+                provider_root = Gtk.MenuItem(label=header_label)
 
-            # Set tooltip with provider details
-            primary = usage.get('primary', {})
-            tooltip_text = f"{config['name']}\nSession: {p_rem:.0f}% remaining"
-            if primary.get('resetDescription'):
-                tooltip_text += f"\nResets: {primary.get('resetDescription')}"
-            if usage.get('accountEmail'):
-                tooltip_text += f"\nAccount: {usage.get('accountEmail')}"
-            provider_root.set_tooltip_text(tooltip_text)
+                # Set tooltip with provider details
+                tooltip_text = f"{config['name']}\nSession: {p_rem:.0f}% remaining"
+                if primary.get('resetDescription'):
+                    tooltip_text += f"\nResets: {primary.get('resetDescription')}"
+                account_email = usage.get('accountEmail') or p_data.get('accountEmail')
+                if account_email:
+                    tooltip_text += f"\nAccount: {account_email}"
+                provider_root.set_tooltip_text(tooltip_text)
 
-            # Create submenu
-            provider_menu = Gtk.Menu()
-            provider_root.set_submenu(provider_menu)
-            menu.append(provider_root)
+                # Create submenu
+                provider_menu = Gtk.Menu()
+                provider_root.set_submenu(provider_menu)
+                menu.append(provider_root)
+                rendered_rows += 1
 
-            # Account details
-            if usage.get('accountEmail'):
-                mi = Gtk.MenuItem(label=f"📧 {usage.get('accountEmail')}")
+                # Account details
+                if account_email:
+                    mi = Gtk.MenuItem(label=f"📧 {account_email}")
+                    mi.set_sensitive(False)
+                    provider_menu.append(mi)
+                    provider_menu.append(Gtk.SeparatorMenuItem())
+
+                # Primary (Session) Usage
+                session_bar = self.make_progress_bar(p_rem, width=self.sparkline_width)
+                session_label = f"Session: {session_bar}"
+                mi = Gtk.MenuItem(label=session_label)
                 mi.set_sensitive(False)
                 provider_menu.append(mi)
-                provider_menu.append(Gtk.SeparatorMenuItem())
 
-            # Primary (Session) Usage
-            session_bar = self.make_progress_bar(p_rem)
-            session_label = f"Session: {session_bar}"
-            mi = Gtk.MenuItem(label=session_label)
-            mi.set_sensitive(False)
-            provider_menu.append(mi)
+                # Add sparkline if we have history
+                if self.history and CHARTS_AVAILABLE:
+                    try:
+                        history = self.history.get_history(p_id, hours=24)
+                        if len(history) >= 2:
+                            sparkline = UsageChart.render_sparkline_text(history, width=self.sparkline_width)
+                            trend = UsageChart.calculate_trend(history)
 
-            # Add sparkline if we have history
-            if self.history and CHARTS_AVAILABLE:
-                try:
-                    history = self.history.get_history(p_id, hours=24)
-                    print(f"[UsageBar] DEBUG: Provider {p_id}, history count: {len(history)}")  # DEBUG
-                    if len(history) >= 2:
-                        sparkline = UsageChart.render_sparkline_text(history, width=20)
-                        trend = UsageChart.calculate_trend(history)
+                            if trend['direction'] == 'up':
+                                trend_icon = '📈'
+                            elif trend['direction'] == 'down':
+                                trend_icon = '📉'
+                            else:
+                                trend_icon = '➡️'
 
-                        # Format trend info
-                        if trend['direction'] == 'up':
-                            trend_icon = '📈'
-                        elif trend['direction'] == 'down':
-                            trend_icon = '📉'
+                            trend_label = f"24h: {sparkline} {trend_icon} {trend['change']:+.0f}%"
+                            ti = Gtk.MenuItem(label=trend_label)
+                            ti.set_sensitive(False)
+                            provider_menu.append(ti)
                         else:
-                            trend_icon = '➡️'
+                            msg = "⏳ Collecting usage data..." if len(history) == 1 else "⏳ Building usage history..."
+                            ti = Gtk.MenuItem(label=msg)
+                            ti.set_sensitive(False)
+                            provider_menu.append(ti)
+                    except Exception as e:
+                        print(f"[UsageBar] Warning: Could not render chart for {p_id}: {e}")
 
-                        trend_label = f"24h: {sparkline} {trend_icon} {trend['change']:+.0f}%"
-                        print(f"[UsageBar] DEBUG: Adding trend line: {trend_label}")  # DEBUG
-                        ti = Gtk.MenuItem(label=trend_label)
-                        ti.set_sensitive(False)
-                        provider_menu.append(ti)
+                if primary.get('resetDescription'):
+                    # Detail Mode: show specific timestamp
+                    reset_text = f"⏰ {primary.get('resetDescription')}"
+                    if self.show_details and primary.get('resetsAt'):
+                        reset_text += f" ({primary.get('resetsAt')})"
+                    ri = Gtk.MenuItem(label=f"    {reset_text}")
+                    ri.set_sensitive(False)
+                    provider_menu.append(ri)
+
+                # Secondary (Weekly) Usage
+                secondary = usage.get('secondary') or {}
+                if isinstance(secondary, dict) and secondary:
+                    sec_rem = 100.0 - self.safe_percent(secondary.get('usedPercent'))
+                    mi = Gtk.MenuItem(label=f"Weekly:  {self.make_progress_bar(sec_rem, width=self.sparkline_width)}")
+                    mi.set_sensitive(False)
+                    provider_menu.append(mi)
+                    if secondary.get('resetDescription'):
+                        rm = Gtk.MenuItem(label=f"    ⏰ {secondary.get('resetDescription')}")
+                        rm.set_sensitive(False)
+                        provider_menu.append(rm)
+
+                # Tertiary (Specific Model) Usage
+                tertiary = usage.get('tertiary') or {}
+                if isinstance(tertiary, dict) and tertiary:
+                    tert_rem = 100.0 - self.safe_percent(tertiary.get('usedPercent'))
+                    label = "Sonnet:" if p_id == 'claude' else "Other:"
+                    mi = Gtk.MenuItem(label=f"{label}   {self.make_progress_bar(tert_rem, width=self.sparkline_width)}")
+                    mi.set_sensitive(False)
+                    provider_menu.append(mi)
+
+                # Credit Balance
+                creds = p_data.get('credits') or {}
+                if isinstance(creds, dict) and creds.get('remaining') is not None:
+                    provider_menu.append(Gtk.SeparatorMenuItem())
+                    remaining = creds.get('remaining')
+                    remaining_numeric = self.safe_float(remaining)
+                    if remaining_numeric is not None:
+                        credit_label = f"💰 ${remaining_numeric:.2f} remaining"
                     else:
-                        # Not enough history yet
-                        print(f"[UsageBar] DEBUG: Not enough history ({len(history)} snapshots)")  # DEBUG
-                        if len(history) == 1:
-                            msg = "⏳ Collecting usage data (refreshing...)"
-                        else:
-                            msg = "⏳ Building usage history..."
-                        ti = Gtk.MenuItem(label=msg)
-                        ti.set_sensitive(False)
-                        provider_menu.append(ti)
-                except Exception as e:
-                    print(f"[UsageBar] Warning: Could not render chart: {e}")
-                    import traceback
-                    traceback.print_exc()
+                        credit_label = f"💰 {remaining} remaining"
+                    mi = Gtk.MenuItem(label=credit_label)
+                    mi.set_sensitive(False)
+                    provider_menu.append(mi)
 
-            if primary.get('resetDescription'):
-                # Detail Mode: show specific timestamp
-                reset_text = f"⏰ {primary.get('resetDescription')}"
-                if self.show_details and primary.get('resetsAt'):
-                    reset_text += f" ({primary.get('resetsAt')})"
-                ri = Gtk.MenuItem(label=f"    {reset_text}")
-                ri.set_sensitive(False)
-                provider_menu.append(ri)
+                # Technical details (Version, etc.)
+                if self.show_details and p_data.get('version'):
+                    provider_menu.append(Gtk.SeparatorMenuItem())
+                    vi = Gtk.MenuItem(label=f"🏷 Version: {p_data.get('version')}")
+                    vi.set_sensitive(False)
+                    provider_menu.append(vi)
 
-            # Secondary (Weekly) Usage
-            secondary = usage.get('secondary')
-            if secondary:
-                sec_rem = 100 - secondary.get('usedPercent', 0)
-                mi = Gtk.MenuItem(label=f"Weekly:  {self.make_progress_bar(sec_rem)}")
-                mi.set_sensitive(False)
-                provider_menu.append(mi)
-                if secondary.get('resetDescription'):
-                    rm = Gtk.MenuItem(label=f"    ⏰ {secondary.get('resetDescription')}")
-                    rm.set_sensitive(False)
-                    provider_menu.append(rm)
+                # Dashboard Link
+                if config.get('url'):
+                    provider_menu.append(Gtk.SeparatorMenuItem())
+                    oi = Gtk.MenuItem(label=f"🌐 Open {config['name']} Dashboard")
+                    dashboard_url = config['url']
+                    oi.connect("activate", lambda w, url=dashboard_url: webbrowser.open(url))
+                    provider_menu.append(oi)
+            except Exception as e:
+                provider_name = str(p_data.get('provider', 'unknown'))
+                print(f"[UsageBar] Warning: Failed to render provider '{provider_name}': {e}")
+                fallback = Gtk.MenuItem(label=f"⚠️ {provider_name}: data unavailable")
+                fallback.set_sensitive(False)
+                menu.append(fallback)
+                rendered_rows += 1
 
-            # Tertiary (Specific Model) Usage
-            tertiary = usage.get('tertiary')
-            if tertiary:
-                tert_rem = 100 - tertiary.get('usedPercent', 0)
-                label = "Sonnet:" if p_id == 'claude' else "Other:"
-                mi = Gtk.MenuItem(label=f"{label}   {self.make_progress_bar(tert_rem)}")
-                mi.set_sensitive(False)
-                provider_menu.append(mi)
-
-            # Credit Balance
-            creds = p_data.get('credits', {})
-            if creds and creds.get('remaining') is not None:
-                provider_menu.append(Gtk.SeparatorMenuItem())
-                mi = Gtk.MenuItem(label=f"💰 ${creds.get('remaining'):.2f} remaining")
-                mi.set_sensitive(False)
-                provider_menu.append(mi)
-
-            # Technical details (Version, etc.)
-            if self.show_details and p_data.get('version'):
-                provider_menu.append(Gtk.SeparatorMenuItem())
-                vi = Gtk.MenuItem(label=f"🏷 Version: {p_data.get('version')}")
-                vi.set_sensitive(False)
-                provider_menu.append(vi)
-
-            # Dashboard Link
-            if config.get('url'):
-                provider_menu.append(Gtk.SeparatorMenuItem())
-                oi = Gtk.MenuItem(label=f"🌐 Open {config['name']} Dashboard")
-                dashboard_url = config['url']
-                oi.connect("activate", lambda w, url=dashboard_url: webbrowser.open(url))
-                provider_menu.append(oi)
+        if rendered_rows == 0:
+            empty_item = Gtk.MenuItem(label="⚠️ No provider data available")
+            empty_item.set_sensitive(False)
+            menu.append(empty_item)
 
         # Bottom Menu Section
         menu.append(Gtk.SeparatorMenuItem())
@@ -542,12 +893,12 @@ class UsageBarTray:
         if critical_id:
             status_class = self.get_status_class(lowest_primary)
             if status_class == 'healthy':
-                self.indicator.set_label("✅", "")
+                self.set_indicator_label("✅")
             else:
                 emoji = '🟢' if status_class == 'healthy' else '🟡' if status_class == 'warning' else '🔴'
-                self.indicator.set_label(f"{emoji} {lowest_primary:.0f}%", "")
+                self.set_indicator_label(f"{emoji} {lowest_primary:.0f}%")
         else:
-            self.indicator.set_label("✅", "")
+            self.set_indicator_label("✅")
 
     def on_detail_toggled(self, widget):
         """Technical Detailed Mode toggle handler."""

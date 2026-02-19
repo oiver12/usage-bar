@@ -4,7 +4,7 @@
 	dh $@
 
 override_dh_auto_build:
-	swdt build -c release --product CodexBarCLI
+	swift build -c release --product CodexBarCLI
 
 override_dh_auto_install:
 	# Install CLI
@@ -19,4 +19,5 @@ override_dh_auto_install:
 	install -D -m 644 usagebar-history.py debian/usagebar/usr/lib/usagebar/usagebar-history.py
 	install -D -m 644 usagebar-charts.py debian/usagebar/usr/lib/usagebar/usagebar-charts.py
 	# Install desktop file
-	install -D -m 644 usagebar.desktop debian/usagebar/usr/share/applications/usagebar.desktop
+	install -D -m 644 usagebar-tray.desktop debian/usagebar/usr/share/applications/usagebar.desktop
+	sed -i 's|^Exec=.*|Exec=usagebar-tray|' debian/usagebar/usr/share/applications/usagebar.desktop

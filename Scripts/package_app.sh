@@ -4,6 +4,7 @@ CONF=${1:-release}
 ALLOW_LLDB=${CODEXBAR_ALLOW_LLDB:-0}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+HOST_OS="$(uname -s)"
 
 # Load version info
 source "$ROOT/version.env"
@@ -11,6 +12,38 @@ source "$ROOT/version.env"
 # Force a clean build to avoid stale binaries.
 rm -rf "$ROOT/.build"
 swift package clean >/dev/null 2>&1 || true
+
+if [[ "$HOST_OS" != "Darwin" ]]; then
+  echo "Linux packaging mode detected (${HOST_OS})."
+  swift build -c "$CONF" --product CodexBarCLI
+
+  STAGE_DIR="$ROOT/dist-linux"
+  rm -rf "$STAGE_DIR"
+  mkdir -p "$STAGE_DIR"
+
+  cp ".build/$CONF/CodexBarCLI" "$STAGE_DIR/usagebar"
+  chmod +x "$STAGE_DIR/usagebar"
+
+  cp "$ROOT/usagebar-tray.py" "$STAGE_DIR/"
+  cp "$ROOT/usagebar-tray-launcher.sh" "$STAGE_DIR/"
+  cp "$ROOT/usagebar-history.py" "$STAGE_DIR/"
+  cp "$ROOT/usagebar-charts.py" "$STAGE_DIR/"
+  cp "$ROOT/usagebar-update.py" "$STAGE_DIR/"
+  cp "$ROOT/README.md" "$STAGE_DIR/"
+  cp "$ROOT/USER_GUIDE.md" "$STAGE_DIR/"
+  cp "$ROOT/LICENSE" "$STAGE_DIR/"
+  cp "$ROOT/version.env" "$STAGE_DIR/"
+
+  chmod +x "$STAGE_DIR/usagebar-tray-launcher.sh"
+
+  cp "$ROOT/usagebar-tray.desktop" "$STAGE_DIR/usagebar.desktop"
+  sed -i 's|^Exec=.*|Exec=usagebar-tray|' "$STAGE_DIR/usagebar.desktop"
+
+  cp -R "$ROOT/assets" "$STAGE_DIR/"
+
+  echo "Created Linux bundle at $STAGE_DIR"
+  exit 0
+fi
 
 swift build -c "$CONF" --arch arm64
 

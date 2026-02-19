@@ -48,7 +48,17 @@ install -m 644 assets/style.css "$APPDIR/usr/lib/usagebar/assets/"
 install -m 644 assets/icons/*.svg "$APPDIR/usr/lib/usagebar/assets/icons/"
 
 # Copy desktop file
-cp usagebar.desktop "$APPDIR/usr/share/applications/"
+cat > "$APPDIR/usr/share/applications/usagebar.desktop" << 'DESKTOPEOF'
+[Desktop Entry]
+Type=Application
+Name=UsageBar Tray
+Comment=AI Usage Monitor System Tray
+Exec=usagebar-tray
+Icon=usagebar
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+DESKTOPEOF
 
 # Copy icon
 cp assets/icons/usagebar-icon.svg "$APPDIR/usr/share/icons/hicolor/512x512/apps/usagebar.svg"

@@ -14,6 +14,7 @@ LOCK_PID_FILE="${LOCK_DIR}/pid"
 WAIT_FOR_LOCK=0
 RUN_TESTS=0
 DEBUG_LLDB=0
+HOST_OS="$(uname -s)"
 
 log()  { printf '%s\n' "$*"; }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -69,6 +70,12 @@ kill_claude_probes() {
   pkill -9 -f "claude (/status|/usage) --allowed-tools" 2>/dev/null || true
 }
 
+kill_usagebar_tray() {
+  pkill -f "${ROOT_DIR}/usagebar-tray.py" 2>/dev/null || true
+  pkill -f "usagebar-tray-launcher.sh" 2>/dev/null || true
+  pkill -f "/usr/bin/usagebar-tray" 2>/dev/null || true
+}
+
 kill_all_codexbar() {
   is_running() {
     pgrep -f "${APP_PROCESS_PATTERN}" >/dev/null 2>&1 \
@@ -122,6 +129,46 @@ done
 
 acquire_lock
 
+if [[ "${HOST_OS}" != "Darwin" ]]; then
+  log "==> Linux mode (${HOST_OS})"
+  log "==> Killing existing UsageBar tray instances"
+  kill_usagebar_tray
+  kill_claude_probes
+
+  run_step "swift build" swift build -q
+  if [[ "${RUN_TESTS}" == "1" ]]; then
+    run_step "swift test" swift test -q
+  fi
+  run_step "package app" "${ROOT_DIR}/Scripts/package_app.sh"
+
+  if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+    PYTHON_GI_CHECK_BIN="${USAGEBAR_PYTHON_BIN:-/usr/bin/python3}"
+    if [[ ! -x "${PYTHON_GI_CHECK_BIN}" ]]; then
+      PYTHON_GI_CHECK_BIN="$(command -v python3 || true)"
+    fi
+
+    if [[ -z "${PYTHON_GI_CHECK_BIN}" ]] || ! "${PYTHON_GI_CHECK_BIN}" -c "import gi" >/dev/null 2>&1; then
+      log "WARN: python3-gi is not installed; skipping tray launch."
+      log "INFO: Install dependencies: sudo apt install python3-gi gir1.2-appindicator3-0.1"
+      exit 0
+    fi
+
+    log "==> launch tray"
+    nohup "${ROOT_DIR}/usagebar-tray-launcher.sh" >/tmp/usagebar-tray.log 2>&1 &
+    disown || true
+    sleep 1
+    if pgrep -f "${ROOT_DIR}/usagebar-tray.py" >/dev/null 2>&1; then
+      log "OK: UsageBar tray is running."
+      exit 0
+    fi
+    log "WARN: Tray did not stay running. Check /tmp/usagebar-tray.log."
+    exit 0
+  fi
+
+  log "INFO: No graphical session detected; skipping tray launch."
+  exit 0
+fi
+
 # 2) Kill all running CodexBar instances (debug, release, bundled).
 log "==> Killing existing CodexBar instances"
 kill_all_codexbar
@@ -133,9 +180,9 @@ if [[ "${RUN_TESTS}" == "1" ]]; then
   run_step "swift test" swift test -q
 fi
 if [[ "${DEBUG_LLDB}" == "1" ]]; then
-  run_step "package app" env CODEXBAR_ALLOW_LLDB=1 "${ROOT_DIR}/scripts/package_app.sh" debug
+  run_step "package app" env CODEXBAR_ALLOW_LLDB=1 "${ROOT_DIR}/Scripts/package_app.sh" debug
 else
-  run_step "package app" "${ROOT_DIR}/scripts/package_app.sh"
+  run_step "package app" "${ROOT_DIR}/Scripts/package_app.sh"
 fi
 
 # 4) Launch the packaged app.

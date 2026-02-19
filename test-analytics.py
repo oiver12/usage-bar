@@ -7,12 +7,25 @@ Creates fake usage snapshots spanning 24 hours.
 import json
 import sys
 import os
+import importlib.util
 from datetime import datetime, timedelta
 
 # Add current directory to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
 
-from usagebar_history import UsageHistory
+def load_local_module(module_name, filename):
+    """Load local modules with hyphenated filenames."""
+    module_path = os.path.join(SCRIPT_DIR, filename)
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load module {module_name} from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+UsageHistory = load_local_module("usagebar_history", "usagebar-history.py").UsageHistory
+UsageChart = load_local_module("usagebar_charts", "usagebar-charts.py").UsageChart
 
 def create_test_snapshots():
     """Create test usage snapshots with varying usage patterns."""
@@ -86,7 +99,6 @@ def create_test_snapshots():
         print(f"Last snapshot: {data[-1]['timestamp']}")
 
         # Show sparkline
-        from usagebar_charts import UsageChart
         sparkline = UsageChart.render_sparkline_text(data, width=20)
         trend = UsageChart.calculate_trend(data)
 

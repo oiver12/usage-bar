@@ -61,7 +61,7 @@ sudo apt install python3-gi gir1.2-appindicator3-0.1 libsqlite3-0
 
 ```bash
 # Create desktop entry
-cp usagebar.desktop ~/.config/autostart/
+cp usagebar-tray.desktop ~/.config/autostart/
 ```
 
 ## Database Location
@@ -94,7 +94,7 @@ pkill -f usagebar-tray
 # Remove files
 sudo rm /usr/local/bin/usagebar
 rm -rf ~/.config/usagebar
-rm ~/.config/autostart/usagebar.desktop
+rm ~/.config/autostart/usagebar-tray.desktop
 ```
 EOF
 echo "✅ Installation guide created"

@@ -15,6 +15,37 @@ REPO_API = "https://api.github.com/repos/tylerisbuilding/UsageBar/releases/lates
 CACHE_FILE = "~/.config/usagebar/update_check.txt"
 
 
+def parse_version(version: str) -> tuple:
+    """Parse a semantic-ish version string into comparable integer parts."""
+    clean = (version or "").strip().lstrip("vV")
+    if not clean:
+        return (0,)
+
+    parts = []
+    for chunk in clean.split("."):
+        numeric = []
+        for char in chunk:
+            if char.isdigit():
+                numeric.append(char)
+            else:
+                break
+        if not numeric:
+            break
+        parts.append(int("".join(numeric)))
+
+    return tuple(parts) if parts else (0,)
+
+
+def is_newer_version(candidate: str, current: str) -> bool:
+    """Return True when candidate version is newer than current version."""
+    candidate_parts = parse_version(candidate)
+    current_parts = parse_version(current)
+    width = max(len(candidate_parts), len(current_parts))
+    candidate_parts += (0,) * (width - len(candidate_parts))
+    current_parts += (0,) * (width - len(current_parts))
+    return candidate_parts > current_parts
+
+
 def check_for_updates() -> Optional[Dict]:
     """
     Check GitHub releases API for new version.
@@ -27,15 +58,16 @@ def check_for_updates() -> Optional[Dict]:
             release = json.loads(response.read().decode())
 
             latest_version = release['tag_name'].lstrip('v')
+            notes_raw = release.get('body', '').strip()
+            notes = notes_raw if len(notes_raw) <= 200 else notes_raw[:200] + '...'
 
-            # Simple version comparison
-            if latest_version > CURRENT_VERSION:
+            if is_newer_version(latest_version, CURRENT_VERSION):
                 return {
                     'available': True,
                     'current_version': CURRENT_VERSION,
                     'latest_version': latest_version,
                     'url': release['html_url'],
-                    'notes': release.get('body', '')[:200] + '...',
+                    'notes': notes,
                     'published_at': release.get('published_at', '')
                 }
 

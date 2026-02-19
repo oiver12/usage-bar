@@ -2,7 +2,7 @@
 Type=Application
 Name=UsageBar Tray
 Comment=AI Usage Monitor System Tray
-Exec=/mnt/data/projects/UsageBar/usagebar-tray-launcher.sh
+Exec=/mnt/data/projects/tools/UsageBar/usagebar-tray-launcher.sh
 Icon=utilities-system-monitor
 Terminal=false
 Categories=Utility;
